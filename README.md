@@ -56,8 +56,11 @@ Hosts may implement additional interfaces for extended behaviour:
 | Interface | Method | Effect |
 |-----------|--------|--------|
 | `SystemPromptAugmenter` | `AugmentSystemPrompt(ctx, current) string` | Dynamically augment the system prompt on every chat request (e.g. append a skill index). Transient — conversation history is not modified. |
+| `InputToolHost` | `CallToolWithInput(ctx, name, args, input) (ToolResult, error)` | Lets a running tool ask the person questions (MCP elicitation). The result then carries `InputRequired` instead of content; the chat shows the questions as a form on the tool call and calls the tool again with the answers and the state it gave, until it finishes. Model calls only — an app view's calls are never asked. |
 
-`StandardHost` implements `SystemPromptAugmenter` via a function field (nil = passthrough).
+`StandardHost` implements `SystemPromptAugmenter` via a function field (nil = passthrough), and `InputToolHost` through the MCP server's `CallToolWithInput`: a native tool's questions (`mcp.Elicit`) and a federated remote server's both reach the chat. A tool may run again from the top for each answer, so it should check before asking and write after. The state that carries the answers back is bound to the person: a host with several users sets `StandardHost.InputPrincipal` to name them, so one person's chat can't answer with another's state.
+
+Asking is opt-in, twice over: the host sets `Config.ToolInput: true`, and the chat page sends `accepts_input` with each call (the bundled `chat.js` does), so an older page or any other caller of `/api/tools/call` keeps getting plain results. Once on, a tool runs again from the top for each answer, so anything it does before asking happens again. A host that embeds `StandardHost` to override `CallTool` must override `CallToolWithInput` too, or leave `ToolInput` off, or its override is bypassed. A host running several instances must give every instance's MCP server the same `SetRequestStateKey`, or an answer that lands on another instance is refused.
 
 ## Persona & slash-command sources
 

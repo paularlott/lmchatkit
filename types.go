@@ -282,11 +282,55 @@ func FilterToolsForModel(tools []Tool) []Tool {
 // UI is the called tool's own _meta.ui (per the MCP Apps extension,
 // SEP-1865), when the underlying MCP server declared one — the frontend uses
 // it to decide whether to render an interactive view for this result.
+//
+// InputRequired is set instead of the rest when the tool asked the person
+// something (MCP elicitation) and needs the answers to finish: the frontend
+// shows the questions and calls the tool again with them (see
+// InputToolHost).
 type ToolResult struct {
 	Content           string             `json:"content"`
 	IsError           bool               `json:"is_error,omitempty"`
 	StructuredContent any                `json:"structured_content,omitempty"`
 	UI                *mcplib.UIToolMeta `json:"ui,omitempty"`
+	InputRequired     *ToolInputRequired `json:"input_required,omitempty"`
+}
+
+// ToolInputRequest is one question a tool asked: a message and the form to
+// answer it with (an MCP elicitation requestedSchema: a flat object of
+// string, number, integer, boolean and enum properties).
+type ToolInputRequest struct {
+	Message string         `json:"message"`
+	Schema  map[string]any `json:"requested_schema"`
+}
+
+// ToolInputRequired holds a tool's open questions, keyed by the name each
+// answer goes back under, and the opaque state to send back with them.
+type ToolInputRequired struct {
+	Requests map[string]ToolInputRequest `json:"requests"`
+	State    string                      `json:"state"`
+}
+
+// ToolInputResponse is the person's answer to one question: Action "accept"
+// with the form's Content, "decline", or "cancel".
+type ToolInputResponse struct {
+	Action  string         `json:"action"`
+	Content map[string]any `json:"content,omitempty"`
+}
+
+// ToolInput carries the answers to a ToolInputRequired and its State.
+type ToolInput struct {
+	Responses map[string]ToolInputResponse
+	State     string
+}
+
+// InputToolHost is implemented by a Host whose tools may ask the person
+// questions while they run (MCP elicitation). handleCallTool uses it for
+// the model's tool calls, so the chat can show a tool's questions and call
+// it again with the answers; input is nil on the first call. Hosts without
+// it run tools with CallTool, where a tool cannot ask. StandardHost
+// implements it.
+type InputToolHost interface {
+	CallToolWithInput(ctx context.Context, name string, arguments json.RawMessage, input *ToolInput) (ToolResult, error)
 }
 
 // PromptArgument is one named argument a prompt accepts.

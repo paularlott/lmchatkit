@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -85,6 +86,15 @@ type toolCallRequest struct {
 	// "app"-visible tool, since nothing about the tool name says which
 	// server it came from.
 	Via string `json:"via,omitempty"`
+	// InputResponses and RequestState answer the questions an earlier call
+	// of the same tool, with the same arguments, came back with
+	// (ToolResult.InputRequired). Model calls only: an app view's call can
+	// not be asked anything.
+	InputResponses map[string]ToolInputResponse `json:"input_responses,omitempty"`
+	RequestState   string                       `json:"request_state,omitempty"`
+	// AcceptsInput: the caller can show a tool's questions and answer them.
+	// Without it the tool runs as a plain CallTool, where it cannot ask.
+	AcceptsInput bool `json:"accepts_input,omitempty"`
 }
 
 // handleCallTool invokes a tool. The frontend calls this after the user
@@ -162,7 +172,29 @@ func (s *Server) handleCallTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.host.CallTool(r.Context(), req.Name, req.Arguments)
+	// A model call may be asked questions when the host supports it: the
+	// result then holds them (InputRequired), and the chat calls again with
+	// the answers. An app view's call never is, since nobody sees it.
+	var (
+		res ToolResult
+		err error
+	)
+	if ih, ok := s.host.(InputToolHost); ok && role == "model" && s.cfg.ToolInput && req.AcceptsInput {
+		var input *ToolInput
+		if req.InputResponses != nil || req.RequestState != "" {
+			input = &ToolInput{Responses: req.InputResponses, State: req.RequestState}
+		}
+		res, err = ih.CallToolWithInput(r.Context(), req.Name, req.Arguments, input)
+		if errors.Is(err, mcplib.ErrInvalidElicitationResult) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else if req.InputResponses != nil || req.RequestState != "" {
+		writeError(w, http.StatusBadRequest, "this tool call cannot take input responses")
+		return
+	} else {
+		res, err = s.host.CallTool(r.Context(), req.Name, req.Arguments)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

@@ -4,7 +4,8 @@
   "private": true,
   "description": "Build pipeline for lmchatkit's embedded chat.js (minified via vite before go:embed).",
   "scripts": {
-    "build": "vite build"
+    "build": "vite build",
+    "test": "node --test web/test/*.test.mjs"
   },
   "devDependencies": {
     "vite": "^6.0.0"

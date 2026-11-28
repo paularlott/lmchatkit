@@ -271,6 +271,13 @@ type StandardHost struct {
 	// skills. Optional: nil = pass through unchanged.
 	SystemPromptAugmenter func(ctx context.Context, current string) string
 
+	// InputPrincipal names the person a chat request is for. A tool's
+	// questions (CallToolWithInput) come back with a state that holds their
+	// answers so far; it is bound to this name, so another person's chat
+	// cannot answer with it. Optional for a single-user host; a host with
+	// several users must set it (or put the user in ctx with mcp.WithTokenInfo).
+	InputPrincipal func(ctx context.Context) string
+
 	// HTTPClient overrides the default client. nil = use http.DefaultClient
 	// with no timeout (streaming needs no overall timeout).
 	HTTPClient *http.Client
@@ -396,7 +403,55 @@ func (h *StandardHost) CallTool(ctx context.Context, name string, arguments json
 		}
 		return ToolResult{}, err
 	}
+	return toolResultOf(ctx, srv, name, argsMap, resp), nil
+}
 
+// CallToolWithInput satisfies InputToolHost: CallTool for a tool that may
+// ask the person questions (MCP elicitation), through the server's
+// in-process input exchange. A remote server's questions arrive the same
+// way when the tool is federated.
+func (h *StandardHost) CallToolWithInput(ctx context.Context, name string, arguments json.RawMessage, input *ToolInput) (ToolResult, error) {
+	srv := h.mcpServer(ctx)
+	if srv == nil {
+		return ToolResult{}, fmt.Errorf("MCP server not available")
+	}
+	var argsMap map[string]any
+	if len(arguments) > 0 {
+		if err := json.Unmarshal(arguments, &argsMap); err != nil {
+			return ToolResult{}, fmt.Errorf("invalid tool arguments: %w", err)
+		}
+	}
+	var in *mcplib.ToolInput
+	if input != nil {
+		in = &mcplib.ToolInput{State: input.State, Responses: make(map[string]*mcplib.ElicitResult, len(input.Responses))}
+		for key, r := range input.Responses {
+			in.Responses[key] = &mcplib.ElicitResult{Action: mcplib.ElicitAction(r.Action), Content: r.Content}
+		}
+	}
+	if h.InputPrincipal != nil {
+		if principal := h.InputPrincipal(ctx); principal != "" {
+			ctx = mcplib.WithInputPrincipal(ctx, principal)
+		}
+	}
+	resp, need, err := srv.CallToolWithInput(ctx, name, argsMap, in)
+	if err != nil {
+		if isMCPToolError(err) {
+			return ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		return ToolResult{}, err
+	}
+	if need != nil {
+		out := &ToolInputRequired{State: need.State, Requests: make(map[string]ToolInputRequest, len(need.Requests))}
+		for key, q := range need.Requests {
+			out.Requests[key] = ToolInputRequest{Message: q.Message, Schema: q.Schema}
+		}
+		return ToolResult{InputRequired: out}, nil
+	}
+	return toolResultOf(ctx, srv, name, argsMap, resp), nil
+}
+
+// toolResultOf is the ToolResult for a tool's response.
+func toolResultOf(ctx context.Context, srv *mcplib.Server, name string, argsMap map[string]any, resp *mcplib.ToolResponse) ToolResult {
 	// The lookup below needs mcplib.WithShowAllTools: a discoverable
 	// (search-only) tool is by design excluded from ListToolsWithContext's
 	// normal result — that's what "discoverable" means — but its _meta.ui
@@ -408,7 +463,7 @@ func (h *StandardHost) CallTool(ctx context.Context, name string, arguments json
 		Content:           mcpToolResponseText(resp),
 		StructuredContent: resp.StructuredContent,
 		UI:                extractUIMeta[mcplib.UIToolMeta](toolMetaByName(toolsForMeta, resolvedToolName(name, argsMap))),
-	}, nil
+	}
 }
 
 // namespaceOf returns the federation namespace prefix of a host-side tool

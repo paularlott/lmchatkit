@@ -303,8 +303,116 @@ const APP_MAX_HEIGHT = 700;
 // failure, not execute whatever that resource contains.
 const APP_MIME_TYPE = "text/html;profile=mcp-app";
 
+// MAX_TOOL_INPUT_ROUNDS bounds how many times one tool call may ask the
+// person something before the chat gives up on it.
+const MAX_TOOL_INPUT_ROUNDS = 10;
+
+// toolInputFields turns a tool question's requestedSchema (MCP elicitation:
+// a flat object of string, number, integer, boolean, enum and multi-select
+// properties) into the fields the question form renders.
+function toolInputFields(schema) {
+  const props = (schema && schema.properties) || {};
+  const required = new Set((schema && Array.isArray(schema.required) && schema.required) || []);
+  return Object.keys(props).map((name) => {
+    const p = props[name] || {};
+    const f = {
+      name,
+      label: p.title || name,
+      description: p.description || "",
+      kind: p.type === "integer" || p.type === "number" || p.type === "boolean" ? p.type : "string",
+      inputType: "text",
+      options: null,
+      required: required.has(name),
+      min: p.minimum ?? p.minLength,
+      max: p.maximum ?? p.maxLength,
+      minItems: p.minItems,
+      maxItems: p.maxItems,
+    };
+    const choices = (list, valueOf, labelOf) => list.map((o, i) => ({ value: valueOf(o, i), label: labelOf(o, i) }));
+    if (p.type === "string" && Array.isArray(p.enum)) {
+      f.kind = "select";
+      f.options = choices(p.enum, (v) => v, (v, i) => (Array.isArray(p.enumNames) && p.enumNames[i]) || v);
+    } else if (p.type === "string" && Array.isArray(p.oneOf)) {
+      f.kind = "select";
+      f.options = choices(p.oneOf, (o) => o.const, (o) => o.title || o.const);
+    } else if (p.type === "array") {
+      const items = p.items || {};
+      f.kind = "multi";
+      f.options = Array.isArray(items.anyOf)
+        ? choices(items.anyOf, (o) => o.const, (o) => o.title || o.const)
+        : choices(items.enum || [], (v) => v, (v) => v);
+    } else if (f.kind === "string") {
+      f.inputType = { email: "email", uri: "url", date: "date", "date-time": "datetime-local" }[p.format] || "text";
+    }
+    if (p.default !== undefined) {
+      f.initial = p.default;
+    } else {
+      f.initial = f.kind === "boolean" ? false : f.kind === "multi" ? [] : "";
+    }
+    return f;
+  });
+}
+
+// toolInputValue checks and converts one field's form value for the answer:
+// { value } (undefined leaves the property out) or { error }.
+function toolInputValue(f, raw) {
+  const empty = raw === "" || raw == null || (Array.isArray(raw) && raw.length === 0);
+  if (f.kind === "boolean") return { value: !!raw };
+  if (empty) {
+    return f.required ? { error: f.label + " is required." } : { value: undefined };
+  }
+  if (f.kind === "integer" || f.kind === "number") {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || (f.kind === "integer" && !Number.isInteger(n))) {
+      return { error: f.label + " must be " + (f.kind === "integer" ? "a whole number." : "a number.") };
+    }
+    if (f.min != null && n < f.min) return { error: f.label + " must be at least " + f.min + "." };
+    if (f.max != null && n > f.max) return { error: f.label + " must be at most " + f.max + "." };
+    return { value: n };
+  }
+  if (f.kind === "multi") {
+    if (f.minItems != null && raw.length < f.minItems) return { error: "Choose at least " + f.minItems + " for " + f.label + "." };
+    if (f.maxItems != null && raw.length > f.maxItems) return { error: "Choose at most " + f.maxItems + " for " + f.label + "." };
+    return { value: [...raw] };
+  }
+  let text = String(raw);
+  if (f.inputType === "datetime-local") {
+    // The picker gives local "YYYY-MM-DDTHH:MM"; the schema wants RFC 3339.
+    const d = new Date(text);
+    if (Number.isNaN(d.getTime())) return { error: f.label + " must be a date and time." };
+    text = d.toISOString();
+  }
+  if (f.kind === "string") {
+    if (f.min != null && text.length < f.min) return { error: f.label + " must be at least " + f.min + " characters." };
+    if (f.max != null && text.length > f.max) return { error: f.label + " must be at most " + f.max + " characters." };
+  }
+  return { value: text };
+}
+
+// withoutToolInput drops a tool call's open question form from a message
+// before it is saved: the form's answers wait in this page only, so a
+// reloaded page must not show a form nothing will receive.
+function withoutToolInput(m) {
+  const copy = { ...m };
+  delete copy.showThinking;
+  if (Array.isArray(copy.tool_calls) && copy.tool_calls.some((c) => c && c.input)) {
+    copy.tool_calls = copy.tool_calls.map((c) => {
+      if (!c || !c.input) return c;
+      const rest = { ...c };
+      delete rest.input;
+      return rest;
+    });
+  }
+  return copy;
+}
+
 function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
   let _msgSeq = 0;
+  // The open tool question forms, by form token: { call, resolve } (see
+  // askToolInput). Kept here, not on the call, so they are never saved, and
+  // so a form on a conversation no longer shown can still be cancelled.
+  const _toolInputResolvers = new Map();
+  let _toolInputSeq = 0;
   return {
     prefix,
     personas: [{ id: "default", name: "Default" }],
@@ -903,6 +1011,9 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
       for (const m of out) {
         if (m.role !== "assistant") continue;
         for (const call of m.tool_calls) {
+          // A question form from another page load has nobody waiting for
+          // its answers.
+          if (call.input && !_toolInputResolvers.has(call.input.token)) delete call.input;
           if (call.result != null) continue;
           const queue = toolMsgQueues.get(call.id);
           const toolMsg = queue && queue.shift();
@@ -1155,11 +1266,7 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
       // NEW reasoning arrives in the current session.
       const cleaned = this.conversations.map((c) => ({
         ...c,
-        messages: c.messages.map((m) => {
-          const copy = { ...m };
-          delete copy.showThinking;
-          return copy;
-        }),
+        messages: c.messages.map(withoutToolInput),
       }));
       sessionStorage.setItem("lmchatkit:conversations", JSON.stringify(cleaned));
     },
@@ -1403,6 +1510,7 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
     },
 
     newChat() {
+      this.cancelToolInputs();
       // Fire-and-forget: newChat is synchronous (many call sites, some of
       // them not worth making async just for this), and the notification
       // still gets its head start over Alpine's own reactive DOM removal
@@ -1440,6 +1548,7 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
     },
 
     startChat() {
+      this.cancelToolInputs();
       // Fire-and-forget — see newChat's identical comment.
       this.teardownMountedAppViews("conversation_closed");
       const id = "c-" + Math.random().toString(36).slice(2, 10);
@@ -1475,6 +1584,7 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
     },
 
     async loadConversation(id) {
+      this.cancelToolInputs();
       // Observing a conversation clears its unread indicator (unread is
       // session-only; this is the only place it's cleared).
       const observed = this.conversations.find((c) => c.id === id);
@@ -1594,11 +1704,7 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
           params: c.params,
           created_at: c.created_at || Date.now(),
           updated_at: Date.now(),
-          messages: this.messages.map((m) => {
-            const copy = { ...m };
-            delete copy.showThinking;
-            return copy;
-          }),
+          messages: this.messages.map(withoutToolInput),
         };
         // Update the local summary in-place.
         c.title = conv.title;
@@ -1727,6 +1833,8 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
     async send() {
       const draft = this.draft.trim();
       if ((!draft && this.attachments.length === 0) || this.streaming) return;
+      // A tool is waiting for an answer: the conversation can't move on yet.
+      if (this.hasOpenToolInput()) return;
 
       if (draft) this.recordInputHistory(draft);
 
@@ -1960,6 +2068,7 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
     },
 
     async streamTurn() {
+      this._turnCancelled = false;
       this.streaming = true;
       // Start the follow timer — continuously scrolls to the bottom every
       // 50ms so streaming text, thinking blocks and tool cards stay in
@@ -2149,11 +2258,12 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
         const pending = reactiveAssistant.tool_calls.some((c) => c.approval === "pending");
         if (!pending) {
           for (const call of reactiveAssistant.tool_calls) {
+            if (this._turnCancelled) break;
             if (call.approval === "approved" && !call.executed) {
               await this.executeToolCall(call);
             }
           }
-          if (reactiveAssistant.tool_calls.length > 0) {
+          if (reactiveAssistant.tool_calls.length > 0 && !this._turnCancelled) {
             await this.streamTurn();
           }
         }
@@ -2323,6 +2433,9 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
         this.abortController.abort();
         this.abortController = null;
       }
+      // Cancel ends the turn: no further tool calls, no follow-up request.
+      this._turnCancelled = true;
+      this.cancelToolInputs();
     },
 
     async readSSE(response, onEvent) {
@@ -2413,6 +2526,112 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
       await this.streamTurn();
     },
 
+    // -- tool questions (MCP elicitation) ----------------------------------
+    // askToolInput shows a tool's questions as a form on its call's card
+    // (call.input, rendered by the template) and resolves with the answers,
+    // keyed as the tool asked: { action: "accept", content } from Submit,
+    // { action: "decline" } from Decline, { action: "cancel" } when the turn
+    // is cancelled.
+    askToolInput(call, need, opts = {}) {
+      const token = "lmchatkit-input-" + (++_toolInputSeq);
+      const requests = (need && need.requests) || {};
+      const questions = Object.keys(requests).sort().map((key) => ({
+        key,
+        message: (requests[key] && requests[key].message) || "",
+        fields: toolInputFields(requests[key] && requests[key].requested_schema),
+      }));
+      const values = {};
+      for (const q of questions) {
+        values[q.key] = {};
+        for (const f of q.fields) {
+          const typed = opts.values && opts.values[q.key] ? opts.values[q.key][f.name] : undefined;
+          const start = typed !== undefined ? typed : f.initial;
+          values[q.key][f.name] = Array.isArray(start) ? [...start] : start;
+        }
+      }
+      return new Promise((resolve) => {
+        _toolInputResolvers.set(token, { call, resolve });
+        call.input = { token, questions, values, error: opts.error || "", errorField: "" };
+        this.jumpToBottom();
+      });
+    },
+
+    submitToolInput(call) {
+      const input = call.input;
+      if (!input) return;
+      const responses = {};
+      for (const q of input.questions) {
+        const content = {};
+        for (const f of q.fields) {
+          const checked = toolInputValue(f, input.values[q.key][f.name]);
+          if (checked.error) {
+            this.showToolInputError(input, checked.error, q, f);
+            return;
+          }
+          if (checked.value !== undefined) content[f.name] = checked.value;
+        }
+        responses[q.key] = { action: "accept", content };
+      }
+      this.finishToolInput(call, responses);
+    },
+
+    // showToolInputError marks the field and announces the error. It is
+    // cleared first so the same message, said again, is announced again.
+    showToolInputError(input, message, q, f) {
+      input.error = "";
+      input.errorField = q.key + "/" + f.name;
+      const show = () => {
+        input.error = message;
+        const qi = input.questions.indexOf(q);
+        const fi = q.fields.indexOf(f);
+        const el = typeof document !== "undefined" && document.getElementById
+          ? document.getElementById(input.token + "-" + qi + "-" + fi) : null;
+        if (el && el.focus) el.focus();
+      };
+      if (typeof this.$nextTick === "function") this.$nextTick(show);
+      else show();
+    },
+
+    declineToolInput(call) {
+      this.answerToolInputWith(call, "decline");
+    },
+
+    answerToolInputWith(call, action) {
+      if (!call.input) return;
+      const responses = {};
+      for (const q of call.input.questions) responses[q.key] = { action };
+      this.finishToolInput(call, responses);
+    },
+
+    finishToolInput(call, responses) {
+      const token = call.input && call.input.token;
+      const entry = token && _toolInputResolvers.get(token);
+      this._lastToolInputValues = call.input ? call.input.values : null;
+      _toolInputResolvers.delete(token);
+      delete call.input;
+      if (entry) entry.resolve(responses);
+      // The form is gone: keep keyboard focus somewhere sensible.
+      if (typeof this.focusComposer === "function") this.focusComposer();
+    },
+
+    // hasOpenToolInput reports a tool question waiting for the person.
+    hasOpenToolInput() {
+      return _toolInputResolvers.size > 0;
+    },
+
+    // cancelToolInputs answers every open question form with cancel (the
+    // person cancelled the turn).
+    cancelToolInputs() {
+      for (const { call, resolve } of [..._toolInputResolvers.values()]) {
+        if (call.input) {
+          this.answerToolInputWith(call, "cancel");
+        } else {
+          resolve({});
+        }
+      }
+      _toolInputResolvers.clear();
+    },
+
     // executeToolCall runs the tool via /api/tools/call and appends a tool
     // message recording the result (for the model's context next turn).
     // Also stashes the result on the call object as `call.result` so the
@@ -2430,12 +2649,56 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
       // stays true across both success and error paths (cleared in finally).
       call.running = true;
       try {
-        const r = await fetch(`${this.prefix}/api/tools/call`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: call.name, arguments: call.arguments }),
-        });
-        const data = await r.json();
+        // A tool may ask the person something while it runs (MCP
+        // elicitation): the answer is then input_required, the questions are
+        // shown on the call's card, and the tool is called again with the
+        // answers and the state it gave, until it finishes.
+        let r;
+        let data;
+        let input = null;
+        let lastNeed = null; // the questions last asked, to ask again if an answer is refused
+        let lastValues = null;
+        for (let round = 0; ; round++) {
+          const body = { name: call.name, arguments: call.arguments, accepts_input: true };
+          if (input) {
+            body.input_responses = input.responses;
+            body.request_state = input.state;
+          }
+          r = await fetch(`${this.prefix}/api/tools/call`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          data = await r.json();
+          if (!r.ok && input && r.status === 400) {
+            if (round >= MAX_TOOL_INPUT_ROUNDS) break;
+            const message = (data && data.error) || "The answer was not accepted.";
+            if (/requestState|request state/i.test(message)) {
+              // The question expired (or the server restarted): ask afresh.
+              input = null;
+              lastNeed = null;
+              continue;
+            }
+            // The tool refused the answer: show the question again, with
+            // what was typed and why, rather than ending the call.
+            call.running = false;
+            const responses = await this.askToolInput(call, lastNeed, { error: message, values: lastValues });
+            call.running = true;
+            input = { responses, state: lastNeed.state };
+            lastValues = this._lastToolInputValues;
+            continue;
+          }
+          if (!r.ok || !data.input_required) break;
+          if (round >= MAX_TOOL_INPUT_ROUNDS) {
+            throw new Error("the tool kept asking questions; stopped after " + MAX_TOOL_INPUT_ROUNDS);
+          }
+          call.running = false;
+          lastNeed = data.input_required;
+          const responses = await this.askToolInput(call, lastNeed);
+          call.running = true;
+          input = { responses, state: lastNeed.state };
+          lastValues = this._lastToolInputValues;
+        }
         const content = !r.ok ? (data.error || `Request failed (${r.status})`) : data.content != null ? data.content : JSON.stringify(data);
         call.result = content;
         call.isError = !r.ok || !!data.is_error;

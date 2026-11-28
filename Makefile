@@ -16,9 +16,10 @@ assets:
 # Build everything an embedding host needs: install deps then minify.
 build-assets: assets-install assets
 
-# Run Go tests.
+# Run Go tests and the chat UI's Node tests.
 test:
 	go test ./...
+	npm test
 
 # Remove the built bundle (the source-of-truth web/src/chat.js is preserved).
 clean:

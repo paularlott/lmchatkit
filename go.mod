@@ -5,7 +5,7 @@ go 1.26.1
 require (
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/paularlott/cli v0.10.2
-	github.com/paularlott/mcp v0.36.0
+	github.com/paularlott/mcp v0.39.0
 )
 
 require (

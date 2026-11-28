@@ -60,6 +60,16 @@ type Config struct {
 	// hosts opt in explicitly.
 	FileUpload bool
 
+	// ToolInput lets a running tool ask the person questions (MCP
+	// elicitation): the model's tool calls go through the Host's
+	// InputToolHost, and the chat shows the questions as a form. Default
+	// false - hosts opt in explicitly. Only a chat page that says it can
+	// answer (accepts_input) is ever given questions, so an older page, or
+	// any other caller of /api/tools/call, keeps getting plain results.
+	// A Host embedding StandardHost to override CallTool must also override
+	// CallToolWithInput (or leave this off), or its CallTool is bypassed.
+	ToolInput bool
+
 	// MaxUploadBytes caps the size of a single uploaded file. Zero uses
 	// the default (10 MB).
 	MaxUploadBytes int64
