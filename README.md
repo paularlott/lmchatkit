@@ -416,7 +416,7 @@ Skills work from any resource source because the virtual tool calls the standard
 ## Frontend
 
 The chat UI lives in [`web/`](web):
-- `web/src/chat.js` — Alpine data component (includes the markdown processor). Conversations persist to `sessionStorage`. The frontend **does not bundle its own Alpine or Tailwind** — it loads them from the host's bundled assets. This keeps lmchatkit free of CDN dependencies and version skew.
+- `web/src/chat.js` — Alpine data component (includes the markdown processor, which escapes HTML in messages and links only `http`, `https` and `mailto` addresses). Conversations persist to `sessionStorage`. The frontend **does not bundle its own Alpine or Tailwind** — it loads them from the host's bundled assets. This keeps lmchatkit free of CDN dependencies and version skew.
 - `examples/chat.html` — reference template that hosts copy into their own template tree (where Tailwind can scan it during build).
 
 ### Script-order gotcha

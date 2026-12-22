@@ -5,9 +5,14 @@
 // tagging, GitHub-style tables (with separator-row header detection),
 // nested ordered/unordered lists (different bullet/numbering styles per
 // depth), nested blockquotes, h1-h6, **bold**, __bold__, *italic*, _italic_,
-// ~~strikethrough~~, [text](url) links, and horizontal rules. Code blocks
-// and inline code have their contents HTML-escaped so user/model-supplied
-// HTML inside them is rendered as text, not executed.
+// ~~strikethrough~~, [text](url) links, and horizontal rules.
+//
+// The text comes from the model, which repeats what tools, files and web
+// pages told it, so none of it may become live HTML. It is escaped before any
+// tag is added, and what holds text in an attribute (a link) or must not be
+// formatted (code) is set aside behind a \0N\0 token until the end, so no
+// later step can match inside it. Links open only http, https and mailto
+// addresses; any other stays as it was written.
 //
 // Globals are exposed on window so chat.js (loaded as a non-module script)
 // can call them without ES imports. This keeps lmchatkit's bundle friendly
@@ -17,20 +22,32 @@
   function processMarkdown(text) {
     if (!text) return '';
 
-    // Protect code spans first so nothing inside them gets re-processed.
-    const codeBlocks = [];
-    const inlineCodeBlocks = [];
+    const kept = [];
+    const keep = (html) => `\0${kept.push(html) - 1}\0`;
+    const restore = (html) => html.replace(/\0(\d+)\0/g, (_, i) => restore(kept[i]));
 
-    text = text.replace(/```[\s\S]*?```/g, (match) => {
-      const placeholder = `CODEBLOCK${codeBlocks.length}PLACEHOLDER`;
-      codeBlocks.push(match);
-      return placeholder;
-    });
+    // Set code aside first so nothing inside it gets re-processed. Only
+    // keep() may make tokens, so the text loses any NUL of its own.
+    text = text
+      .replace(/\0/g, '')
+      .replace(/```(\w*)([\s\S]*?)```/g, (_, lang, code) =>
+        keep(`<pre class="md-pre"><code class="language-${lang || 'text'}">${escapeHtml(code.trim())}</code></pre>`))
+      .replace(/`([^`\n]+)`/g, (_, code) => keep(`<code class="md-code">${escapeHtml(code)}</code>`));
 
-    text = text.replace(/`[^`\n]+`/g, (match) => {
-      const placeholder = `INLINECODE${inlineCodeBlocks.length}PLACEHOLDER`;
-      inlineCodeBlocks.push(match);
-      return placeholder;
+    // Everything else is text: entities stay as they are, and <br> is the one
+    // tag kept, as models use it to break lines in table cells.
+    text = text
+      .replace(/&(?!(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);)/gi, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/&lt;br\s*\/?&gt;/gi, '<br>');
+
+    // Links, with an optional title, which isn't shown.
+    text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, label, target) => {
+      const url = target.trim().replace(/\s+(?:&quot;[\s\S]*&quot;|'[\s\S]*')$/, '');
+      if (!/^(?:https?:\/\/|mailto:)[^\s\0<>]+$/i.test(url)) return match;
+      return `${keep(`<a href="${url}" class="md-a" target="_blank" rel="noopener noreferrer">`)}${label}</a>`;
     });
 
     // Tables (multi-line, pipe-delimited, optional header separator row).
@@ -43,9 +60,9 @@
       .trim()
       // Block quotes (> text) — supports multi-line, recursively formats
       // inner bold/italic/code/links.
-      .replace(/^((?:>\s*.+(?:\n|$))+)/gm, (match) => {
+      .replace(/^((?:&gt;\s*.+(?:\n|$))+)/gm, (match) => {
         const lines = match.split('\n').filter((line) => line.trim());
-        const content = lines.map((line) => line.replace(/^>\s?/, '')).join('\n');
+        const content = lines.map((line) => line.replace(/^&gt;\s?/, '')).join('\n');
         return `<blockquote class="md-blockquote">${processNestedMarkdown(content)}</blockquote>\n`;
       })
       // Lists (ordered and unordered, with nesting).
@@ -74,36 +91,15 @@
       // Italic.
       .replace(/\*([^*\s][^*]*[^*\s]|[^*\s])\*/g, '<em>$1</em>')
       .replace(/\b_([^_\s][^_]*[^_\s]|[^_\s])_\b/g, '<em>$1</em>')
-      // Links.
-      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" class="md-a" target="_blank" rel="noopener noreferrer">$1</a>')
       // Line breaks.
       .replace(/\n/g, '<br>');
 
-    // Restore inline code (escaped).
-    inlineCodeBlocks.forEach((code, index) => {
-      const placeholder = `INLINECODE${index}PLACEHOLDER`;
-      const codeContent = code.slice(1, -1);
-      const replacement = `<code class="md-code">${escapeHtml(codeContent)}</code>`;
-      text = text.replace(placeholder, replacement);
-    });
-
-    // Restore fenced code blocks (escaped, tagged with language).
-    codeBlocks.forEach((code, index) => {
-      const placeholder = `CODEBLOCK${index}PLACEHOLDER`;
-      const match = code.match(/```(\w+)?\s*([\s\S]*?)\s*```/);
-      if (match) {
-        const [, lang, codeContent] = match;
-        const language = lang || 'text';
-        const replacement = `<pre class="md-pre"><code class="language-${language}">${escapeHtml(codeContent.trim())}</code></pre>`;
-        text = text.replace(placeholder, replacement);
-      }
-    });
-
-    return text;
+    return restore(text);
   }
 
   // processNestedMarkdown is the inner formatter for blockquote + list-item
-  // + table-cell content: bold, italic, inline code, links, line breaks.
+  // + table-cell content: bold, italic, inline code, line breaks. Its text is
+  // escaped already, with the links and code in it set aside.
   function processNestedMarkdown(text) {
     return text
       .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
@@ -111,7 +107,6 @@
       .replace(/\*([^*\s][^*]*[^*\s]|[^*\s])\*/g, '<em>$1</em>')
       .replace(/\b_([^_\s][^_]*[^_\s]|[^_\s])_\b/g, '<em>$1</em>')
       .replace(/`([^`]+)`/g, '<code class="md-code">$1</code>')
-      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" class="md-a" target="_blank" rel="noopener noreferrer">$1</a>')
       .replace(/\n/g, '<br>');
   }
 
@@ -230,13 +225,15 @@
     return html;
   }
 
-  // escapeHtml is the canonical "render this string as text" helper —
-  // anything inside a <code>/<pre> block goes through this so the model
-  // can't inject markup via its code output.
+  // escapeHtml is the canonical "render this string as text" helper, for
+  // element content and quoted attributes.
   function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    return String(text ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   // Expose on window so non-module chat.js can call them.
@@ -3326,13 +3323,10 @@ function lmchatkit({ prefix, browserOnly = false, autoStartChat = false }) {
     // formatContent renders model output (markdown) to HTML. Defined here
     // rather than inline in the template so the template can call
     // m.content via formatContent(m.content) and get code blocks, tables,
-    // lists, etc. Falls back to the raw text if markdown.js isn't loaded.
+    // lists, etc. The result goes in as HTML, so it must never be raw text.
     formatContent(content) {
       if (!content) return "";
-      if (typeof window.processMarkdown === "function") {
-        return window.processMarkdown(content);
-      }
-      return content;
+      return window.processMarkdown(content);
     },
 
     // BOTTOM_TOLERANCE is how close to the bottom counts as "at the
